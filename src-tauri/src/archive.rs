@@ -550,16 +550,40 @@ pub fn extract_archive(
 }
 
 fn sanitize_path(base: &Path, relative: &str) -> Result<PathBuf, String> {
+    if relative.contains('\0') {
+        return Err("Invalid null byte in archive entry path!".to_string());
+    }
     let cleaned = relative.replace('\\', "/");
-    let parts = cleaned.split('/').filter(|p| !p.is_empty() && *p != "." && *p != "..");
+    if cleaned.starts_with('/') {
+        return Err(format!("Absolute path traversal attempt prevented: {}", relative));
+    }
     let mut out = base.to_path_buf();
-    for part in parts {
-        out.push(part);
+    for comp in Path::new(&cleaned).components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                // Reject Windows drive prefixes (e.g. "C:") even on Unix hosts
+                if s.contains(':') {
+                    return Err(format!("Drive prefix traversal attempt prevented: {}", relative));
+                }
+                out.push(part);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!("Directory traversal attempt prevented: {}", relative));
+            }
+        }
     }
     if !out.starts_with(base) {
         return Err("Directory traversal attempt prevented!".to_string());
     }
     Ok(out)
+}
+
+fn is_safe_tar_entry_type(entry_type: tar::EntryType) -> bool {
+    entry_type.is_file() || entry_type.is_dir()
 }
 
 fn extract_zip(
@@ -618,6 +642,10 @@ fn extract_tar_gz(
 
     for entry_res in archive.entries().map_err(|e| e.to_string())? {
         let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let etype = entry.header().entry_type();
+        if !is_safe_tar_entry_type(etype) {
+            return Err("Refusing to extract unsafe TAR symlink/hardlink/device entry!".to_string());
+        }
         let path = entry.path().map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
 
         if let Some(ref set) = filter_set {
@@ -627,7 +655,7 @@ fn extract_tar_gz(
         }
 
         let out_path = sanitize_path(dest_dir, &path)?;
-        if entry.header().entry_type().is_dir() {
+        if etype.is_dir() {
             std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
         } else {
             if let Some(p) = out_path.parent() {
@@ -656,6 +684,10 @@ fn extract_tar_zst(
 
     for entry_res in archive.entries().map_err(|e| e.to_string())? {
         let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let etype = entry.header().entry_type();
+        if !is_safe_tar_entry_type(etype) {
+            return Err("Refusing to extract unsafe TAR symlink/hardlink/device entry!".to_string());
+        }
         let path = entry.path().map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
 
         if let Some(ref set) = filter_set {
@@ -665,7 +697,7 @@ fn extract_tar_zst(
         }
 
         let out_path = sanitize_path(dest_dir, &path)?;
-        if entry.header().entry_type().is_dir() {
+        if etype.is_dir() {
             std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
         } else {
             if let Some(p) = out_path.parent() {
@@ -693,6 +725,10 @@ fn extract_tar(
 
     for entry_res in archive.entries().map_err(|e| e.to_string())? {
         let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let etype = entry.header().entry_type();
+        if !is_safe_tar_entry_type(etype) {
+            return Err("Refusing to extract unsafe TAR symlink/hardlink/device entry!".to_string());
+        }
         let path = entry.path().map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
 
         if let Some(ref set) = filter_set {
@@ -702,7 +738,7 @@ fn extract_tar(
         }
 
         let out_path = sanitize_path(dest_dir, &path)?;
-        if entry.header().entry_type().is_dir() {
+        if etype.is_dir() {
             std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
         } else {
             if let Some(p) = out_path.parent() {
@@ -717,9 +753,28 @@ fn extract_tar(
 }
 
 fn extract_7z(archive_path: &str, dest_dir: &Path) -> Result<usize, String> {
-    sevenz_rust::decompress_file(archive_path, dest_dir)
-        .map_err(|e| format!("Failed to extract 7z archive: {}", e))?;
-    Ok(1)
+    let mut count = 0usize;
+    sevenz_rust::decompress_file_with_extract_fn(archive_path, dest_dir, |entry, reader, _| {
+        let out_path = sanitize_path(dest_dir, entry.name())
+            .map_err(|e| sevenz_rust::Error::other(e))?;
+        if entry.is_directory() {
+            std::fs::create_dir_all(&out_path)
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+            }
+            let mut outfile = File::create(&out_path)
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+            std::io::copy(reader, &mut outfile)
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+            count += 1;
+        }
+        Ok(true)
+    })
+    .map_err(|e| format!("Failed to extract 7z archive: {}", e))?;
+    Ok(count)
 }
 
 fn extract_rar(
@@ -732,8 +787,18 @@ fn extract_rar(
         .map_err(|e| format!("Failed to open RAR archive: {:?}", e))?;
     let mut count = 0;
     while let Some(header) = archive.read_header().map_err(|e| format!("{:?}", e))? {
-        archive = header.extract_with_base(dest_dir).map_err(|e| format!("{:?}", e))?;
-        count += 1;
+        let entry_name = header.entry().filename.to_string_lossy().to_string();
+        let out_path = sanitize_path(dest_dir, &entry_name)?;
+        if header.entry().is_directory() {
+            std::fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
+            archive = header.skip().map_err(|e| format!("{:?}", e))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            archive = header.extract_to(&out_path).map_err(|e| format!("{:?}", e))?;
+            count += 1;
+        }
     }
     Ok(count)
 }
