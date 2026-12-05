@@ -101,9 +101,11 @@ mod tests {
 
     #[test]
     fn test_read_user_rar() {
-        let user_rar = r"C:\Users\Coraj\Downloads\Project Ultimate Reshade - ETS2_ATS.rar";
-        if std::path::Path::new(user_rar).exists() {
-            let entries = archive::list_archive(user_rar).expect("Failed to list user RAR archive");
+        let user_rar = std::env::var("USERPROFILE")
+            .map(|u| format!(r"{}\Downloads\Project Ultimate Reshade - ETS2_ATS.rar", u))
+            .unwrap_or_default();
+        if !user_rar.is_empty() && std::path::Path::new(&user_rar).exists() {
+            let entries = archive::list_archive(&user_rar).expect("Failed to list user RAR archive");
             println!("User RAR entries count: {}", entries.len());
             assert!(!entries.is_empty(), "Archive should contain entries");
             for e in entries.iter().take(5) {
