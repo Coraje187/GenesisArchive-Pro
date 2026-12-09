@@ -4,7 +4,7 @@
 
 ### The Modern, Blazing-Fast, 100% Free WinRAR Alternative for Windows & Linux.
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Engine-Rust%201.97-orange.svg)](https://www.rust-lang.org/)
 [![Tauri v2](https://img.shields.io/badge/UI-Tauri%20v2%20%2B%20React%2019-24C8DB.svg)](https://tauri.app/)
 [![Zstandard](https://img.shields.io/badge/Compression-Meta%20Zstandard-0080FF.svg)](https://facebook.github.io/zstd/)
@@ -72,7 +72,7 @@ Algorithm: Standard Deflate / WinRAR style (Gzip - Level 6)
 GenesisArchive was designed 100% clean-room from scratch in Rust and TypeScript:
 * **Zero proprietary RAR code:** We do not use or reverse-engineer Eugene Roshal's proprietary RAR compression algorithms.
 * **Open Standards:** Compression relies exclusively on open standards (Meta Zstandard, PKWARE ZIP, 7-Zip LZMA, POSIX TAR) while providing full decompression for RAR4/RAR5 archives via open decompression libraries.
-* **Immune to Copyright Claims:** Free for personal, commercial, and enterprise deployment under the MIT License.
+* **Immune to Copyright Claims:** Free for personal, commercial, and enterprise deployment under the Apache-2.0 License.
 
 ---
 
@@ -116,7 +116,7 @@ This generates:
 
 ## 📄 License
 
-Distributed under the **MIT License**. See `LICENSE` for details.
+Distributed under the **Apache-2.0 License**. See `LICENSE` for details.
 
 ---
 
