@@ -126,7 +126,7 @@ WinRAR® is a registered trademark of win.rar GmbH. All other product names, tra
 
 ## License & Trademarks
 
-Copyright © 2026 **Coraje187** / **Genesis Grid Labs** ([genesisgridlabs.xyz](https://genesisgridlabs.xyz))
+Copyright © 2026 **Coraje187** / **Genesis Grid Labs** ([genesisgridlabs.com](https://genesisgridlabs.com))
 
 This project is open-source software licensed under the [Apache License 2.0](LICENSE).
 
