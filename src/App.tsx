@@ -1,5 +1,7 @@
 import React, { useState, useEffect, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   Folder,
   FileText,
@@ -21,6 +23,7 @@ import {
   FolderPlus,
   FileCheck,
   AlertTriangle,
+  Lock,
 } from "lucide-react";
 import "./App.css";
 
@@ -147,13 +150,87 @@ export default function App() {
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [createFormat, setCreateFormat] = useState("tar.zst");
   const [createLevel, setCreateLevel] = useState(3);
+  const [createPassword, setCreatePassword] = useState("");
+  const [createSplitMb, setCreateSplitMb] = useState<number>(0);
   const [sourceFiles, setSourceFiles] = useState<string[]>([]);
   const [isCompressing, setIsCompressing] = useState(false);
+
+  const [progress, setProgress] = useState<{
+    operation: string;
+    current: number;
+    total: number;
+    current_file: string;
+    percent: number;
+  } | null>(null);
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
 
   const [showSecurityModal, setShowSecurityModal] = useState(false);
   const [showBenchmarkModal, setShowBenchmarkModal] = useState(false);
   const [benchmarks, setBenchmarks] = useState<BenchmarkResult[]>([]);
   const [isBenchmarking, setIsBenchmarking] = useState(false);
+
+  useEffect(() => {
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenDrag: (() => void) | undefined;
+
+    listen<{
+      operation: string;
+      current: number;
+      total: number;
+      current_file: string;
+      percent: number;
+    }>("archive-progress", (event) => {
+      setProgress(event.payload);
+    }).then((fn) => {
+      unlistenProgress = fn;
+    });
+
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (event.payload.type === "over") {
+          setIsDraggingOver(true);
+        } else if (event.payload.type === "leave") {
+          setIsDraggingOver(false);
+        } else if (event.payload.type === "drop") {
+          setIsDraggingOver(false);
+          const dropped = event.payload.paths || [];
+          if (dropped.length === 1) {
+            await openArchiveFromPath(dropped[0]);
+          } else if (dropped.length > 1) {
+            const dest = await invoke<string | null>("pick_destination_folder");
+            if (!dest) return;
+            try {
+              const res = await invoke<{
+                archives_processed: number;
+                total_files_extracted: number;
+                errors: string[];
+              }>("extract_multiple_archives", {
+                archivePaths: dropped,
+                destination: dest,
+                createSubfolders: true,
+                password: null,
+              });
+              const errMsg = res.errors.length > 0 ? `\n\nErrors:\n${res.errors.join("\n")}` : "";
+              alert(
+                `Extracted ${res.archives_processed} archive(s) (${res.total_files_extracted} files) to:\n${dest}${errMsg}`
+              );
+            } catch (err) {
+              alert(`Drop extraction failed: ${err}`);
+            } finally {
+              setProgress(null);
+            }
+          }
+        }
+      })
+      .then((fn) => {
+        unlistenDrag = fn;
+      });
+
+    return () => {
+      if (unlistenProgress) unlistenProgress();
+      if (unlistenDrag) unlistenDrag();
+    };
+  }, []);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) || tabs[0],
@@ -164,10 +241,11 @@ export default function App() {
     setTabs((prev) => prev.map((t) => (t.id === activeTabId ? updater(t) : t)));
   };
 
-  const openArchiveFromPath = async (archivePath: string) => {
+  const openArchiveFromPath = async (archivePath: string, password?: string) => {
     try {
       const entries = await invoke<ArchiveEntry[]>("list_archive", {
         archivePath,
+        password: password || null,
       });
 
       const report = await invoke<SecurityReport>("get_security_report", {
@@ -243,19 +321,62 @@ export default function App() {
     }
   };
 
+  const runWithPasswordRetry = async <T,>(
+    action: (password: string | null) => Promise<T>
+  ): Promise<T | null> => {
+    try {
+      return await action(null);
+    } catch (err) {
+      const msg = String(err);
+      if (msg.includes("PASSWORD_REQUIRED") || msg.toLowerCase().includes("password")) {
+        const pwd = window.prompt("This archive is password-protected. Enter password:");
+        if (pwd === null) return null;
+        return await action(pwd);
+      }
+      throw err;
+    }
+  };
+
+  const handleExtractHere = async () => {
+    if (!activeTab.archivePath) return;
+    try {
+      const res = await runWithPasswordRetry((pwd) =>
+        invoke<[number, string]>("extract_here", {
+          archivePath: activeTab.archivePath,
+          password: pwd,
+        })
+      );
+      if (res) {
+        const [count, targetDir] = res;
+        alert(`Successfully extracted ${count} files to:\n${targetDir}`);
+      }
+    } catch (err) {
+      alert(`Extraction failed: ${err}`);
+    } finally {
+      setProgress(null);
+    }
+  };
+
   const handleExtractAll = async () => {
     if (!activeTab.archivePath) return;
     try {
       const dest = await invoke<string | null>("pick_destination_folder");
       if (!dest) return;
-      const count = await invoke<number>("extract_archive", {
-        archivePath: activeTab.archivePath,
-        destination: dest,
-        selectedFiles: null,
-      });
-      alert(`Successfully extracted ${count} files to:\n${dest}`);
+      const count = await runWithPasswordRetry((pwd) =>
+        invoke<number>("extract_archive", {
+          archivePath: activeTab.archivePath,
+          destination: dest,
+          selectedFiles: null,
+          password: pwd,
+        })
+      );
+      if (count !== null) {
+        alert(`Successfully extracted ${count} files to:\n${dest}`);
+      }
     } catch (err) {
       alert(`Extraction failed: ${err}`);
+    } finally {
+      setProgress(null);
     }
   };
 
@@ -264,14 +385,21 @@ export default function App() {
     try {
       const dest = await invoke<string | null>("pick_destination_folder");
       if (!dest) return;
-      await invoke<number>("extract_archive", {
-        archivePath: activeTab.archivePath,
-        destination: dest,
-        selectedFiles: [activeTab.selectedEntry.path],
-      });
-      alert(`Successfully extracted selected file to:\n${dest}`);
+      const count = await runWithPasswordRetry((pwd) =>
+        invoke<number>("extract_archive", {
+          archivePath: activeTab.archivePath,
+          destination: dest,
+          selectedFiles: [activeTab.selectedEntry!.path],
+          password: pwd,
+        })
+      );
+      if (count !== null) {
+        alert(`Successfully extracted selected file to:\n${dest}`);
+      }
     } catch (err) {
       alert(`Extraction failed: ${err}`);
+    } finally {
+      setProgress(null);
     }
   };
 
@@ -289,6 +417,7 @@ export default function App() {
         archivePaths: files,
         destination: dest,
         createSubfolders: true,
+        password: null,
       });
       const errMsg =
         result.errors && result.errors.length > 0
@@ -299,6 +428,8 @@ export default function App() {
       );
     } catch (err) {
       alert(`Batch extraction failed: ${err}`);
+    } finally {
+      setProgress(null);
     }
   };
 
@@ -335,14 +466,20 @@ export default function App() {
         format: createFormat,
         sourcePaths: sourceFiles,
         compressionLevel: createLevel,
+        password: createPassword.trim() || null,
+        splitSizeMb: createSplitMb > 0 ? createSplitMb : null,
       });
       setShowCreateModal(false);
       setSourceFiles([]);
-      alert(`Success! Packed ${count} items into:\n${savePath}`);
+      setCreatePassword("");
+      setCreateSplitMb(0);
+      const splitNote = createSplitMb > 0 ? `\n(Split into ${createSplitMb} MB volumes: .001, .002, ...)` : "";
+      alert(`Success! Packed ${count} items into:\n${savePath}${splitNote}`);
     } catch (err) {
       alert(`Failed to create archive: ${err}`);
     } finally {
       setIsCompressing(false);
+      setProgress(null);
     }
   };
 
@@ -490,6 +627,15 @@ export default function App() {
 
         <button className="btn-tool" onClick={() => setShowCreateModal(true)}>
           <Plus size={16} /> New Archive
+        </button>
+
+        <button
+          className="btn-tool"
+          disabled={!activeTab.archivePath}
+          onClick={handleExtractHere}
+          title="Extract directly beside the archive into its own folder (1-click)"
+        >
+          <Zap size={16} /> Extract Here
         </button>
 
         <button
@@ -797,6 +943,53 @@ export default function App() {
                 </div>
               </div>
 
+              <div className="form-group" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <div>
+                  <div className="form-label">Split into Volumes (.001, .002...)</div>
+                  <select
+                    value={createSplitMb}
+                    onChange={(e) => setCreateSplitMb(Number(e.target.value))}
+                    style={{
+                      width: "100%",
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-app)",
+                      color: "var(--text)",
+                    }}
+                  >
+                    <option value={0}>Single file (No split)</option>
+                    <option value={10}>10 MB (Discord)</option>
+                    <option value={25}>25 MB (Email)</option>
+                    <option value={100}>100 MB</option>
+                    <option value={700}>700 MB (CD)</option>
+                    <option value={1024}>1 GB</option>
+                    <option value={4096}>4 GB (FAT32)</option>
+                  </select>
+                </div>
+                <div>
+                  <div className="form-label" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <Lock size={13} /> Password {createFormat === "zip" ? "(AES-256)" : "(ZIP only)"}
+                  </div>
+                  <input
+                    type="password"
+                    placeholder={createFormat === "zip" ? "Optional AES-256 password" : "Switch to .zip to encrypt"}
+                    disabled={createFormat !== "zip"}
+                    value={createPassword}
+                    onChange={(e) => setCreatePassword(e.target.value)}
+                    style={{
+                      width: "100%",
+                      padding: "8px 10px",
+                      borderRadius: 6,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-app)",
+                      color: "var(--text)",
+                      opacity: createFormat === "zip" ? 1 : 0.5,
+                    }}
+                  />
+                </div>
+              </div>
+
               <div className="form-group">
                 <div className="form-label">Files & Folders to Compress ({sourceFiles.length})</div>
                 <div style={{ display: "flex", gap: 8 }}>
@@ -986,6 +1179,93 @@ export default function App() {
                 Done
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* Live Progress Bar & Cancel Overlay */}
+      {progress && (
+        <div
+          style={{
+            position: "fixed",
+            bottom: 20,
+            right: 20,
+            width: 360,
+            background: "var(--bg-panel)",
+            border: "1px solid var(--accent)",
+            borderRadius: 12,
+            padding: "14px 16px",
+            boxShadow: "0 10px 30px rgba(0,0,0,0.45)",
+            zIndex: 9999,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+            <strong style={{ fontSize: 13 }}>
+              {progress.operation} ({progress.percent}%)
+            </strong>
+            <button
+              className="btn-tool"
+              style={{ padding: "3px 10px", fontSize: 12, color: "var(--danger)", borderColor: "var(--danger)" }}
+              onClick={() => invoke("cancel_operation")}
+            >
+              Cancel
+            </button>
+          </div>
+          <div
+            style={{
+              height: 8,
+              borderRadius: 999,
+              background: "var(--bg-app)",
+              overflow: "hidden",
+              marginBottom: 6,
+            }}
+          >
+            <div
+              style={{
+                width: `${progress.percent}%`,
+                height: "100%",
+                background: "var(--accent)",
+                transition: "width 120ms ease",
+              }}
+            />
+          </div>
+          <div
+            style={{
+              fontSize: 11,
+              color: "var(--text-muted)",
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {progress.current}/{progress.total} — {progress.current_file}
+          </div>
+        </div>
+      )}
+
+      {/* Drag & Drop Overlay */}
+      {isDraggingOver && (
+        <div
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(15, 23, 42, 0.78)",
+            border: "3px dashed var(--accent)",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 12,
+            zIndex: 10000,
+            pointerEvents: "none",
+          }}
+        >
+          <UploadCloud size={48} color="var(--accent)" />
+          <div style={{ fontSize: 20, fontWeight: 700, color: "#fff" }}>
+            Drop Archive(s) to Open or Batch Extract
+          </div>
+          <div style={{ fontSize: 13, color: "#cbd5e1" }}>
+            Supports .zip, .7z, .rar, .tar.gz, .tar.zst & split parts (.001, .002, .z01)
           </div>
         </div>
       )}

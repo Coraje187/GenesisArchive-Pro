@@ -1,14 +1,89 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write, Cursor};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
+
+static CANCEL_FLAG: AtomicBool = AtomicBool::new(false);
+
+pub fn request_cancel() {
+    CANCEL_FLAG.store(true, Ordering::SeqCst);
+}
+
+pub fn reset_cancel() {
+    CANCEL_FLAG.store(false, Ordering::SeqCst);
+}
+
+pub fn is_cancelled() -> bool {
+    CANCEL_FLAG.load(Ordering::SeqCst)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProgressPayload {
+    pub operation: String,
+    pub current: usize,
+    pub total: usize,
+    pub current_file: String,
+    pub percent: u8,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchExtractResult {
     pub archives_processed: usize,
     pub total_files_extracted: usize,
     pub errors: Vec<String>,
+}
+
+/// Split a completed archive file into `<path>.001`, `<path>.002`, ... chunks of `chunk_bytes` each,
+/// removing the original unsplit file on success. Returns the number of volumes written.
+pub fn split_file_into_volumes(archive_path: &Path, chunk_bytes: u64) -> Result<usize, String> {
+    if chunk_bytes == 0 {
+        return Ok(1);
+    }
+    let meta = std::fs::metadata(archive_path).map_err(|e| e.to_string())?;
+    if meta.len() <= chunk_bytes {
+        return Ok(1);
+    }
+
+    let mut src = File::open(archive_path).map_err(|e| e.to_string())?;
+    let mut part_idx = 1usize;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    loop {
+        if is_cancelled() {
+            return Err("Operation cancelled by user.".to_string());
+        }
+        let mut remaining = chunk_bytes;
+        let part_path = PathBuf::from(format!("{}.{:03}", archive_path.to_string_lossy(), part_idx));
+        let mut part_file: Option<File> = None;
+
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let n = src.read(&mut buf[..to_read]).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            if part_file.is_none() {
+                part_file = Some(File::create(&part_path).map_err(|e| e.to_string())?);
+            }
+            part_file
+                .as_mut()
+                .unwrap()
+                .write_all(&buf[..n])
+                .map_err(|e| e.to_string())?;
+            remaining -= n as u64;
+        }
+
+        if part_file.is_none() {
+            break;
+        }
+        part_idx += 1;
+    }
+
+    drop(src);
+    let _ = std::fs::remove_file(archive_path);
+    Ok(part_idx - 1)
 }
 
 /// Zero-copy virtual reader over one or more sequential volume files (e.g. `.7z.001`, `.7z.002`,
@@ -242,12 +317,19 @@ fn format_date(dt: Option<zip::DateTime>) -> String {
 }
 
 pub fn list_archive(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
+    list_archive_with_password(archive_path, None)
+}
+
+pub fn list_archive_with_password(
+    archive_path: &str,
+    password: Option<&str>,
+) -> Result<Vec<ArchiveEntry>, String> {
     let (volumes, file_name) = resolve_archive_volumes(archive_path)?;
 
     if file_name.ends_with(".zip") {
         list_zip(&volumes)
     } else if file_name.ends_with(".rar") {
-        list_rar(archive_path)
+        list_rar(archive_path, password)
     } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
         list_tar_gz(&volumes)
     } else if file_name.ends_with(".tar.zst") || file_name.ends_with(".tzst") {
@@ -255,12 +337,12 @@ pub fn list_archive(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
     } else if file_name.ends_with(".tar") {
         list_tar(&volumes)
     } else if file_name.ends_with(".7z") {
-        list_7z(&volumes)
+        list_7z(&volumes, password)
     } else {
         // Fallback: try zip, then 7z, then tar
         if let Ok(entries) = list_zip(&volumes) {
             Ok(entries)
-        } else if let Ok(entries) = list_7z(&volumes) {
+        } else if let Ok(entries) = list_7z(&volumes, password) {
             Ok(entries)
         } else if let Ok(entries) = list_tar(&volumes) {
             Ok(entries)
@@ -419,11 +501,15 @@ fn list_tar_zst(volumes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, String> {
     Ok(entries)
 }
 
-fn list_7z(volumes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, String> {
+fn list_7z(volumes: &[PathBuf], password: Option<&str>) -> Result<Vec<ArchiveEntry>, String> {
     let reader = MultiVolumeReader::open(volumes).map_err(|e| format!("Failed to open 7z volumes: {}", e))?;
     let total_len = reader.total_len();
-    let reader = sevenz_rust::SevenZReader::new(reader, total_len, sevenz_rust::Password::empty())
-        .map_err(|e| format!("Failed to read 7z: {}", e))?;
+    let pwd = match password {
+        Some(p) if !p.is_empty() => sevenz_rust::Password::from(p),
+        _ => sevenz_rust::Password::empty(),
+    };
+    let reader = sevenz_rust::SevenZReader::new(reader, total_len, pwd)
+        .map_err(|e| format!("Failed to read 7z (password may be required): {}", e))?;
 
     let mut entries = Vec::new();
     for entry in reader.archive().files.iter() {
@@ -455,8 +541,12 @@ fn list_7z(volumes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, String> {
     Ok(entries)
 }
 
-fn list_rar(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
-    let mut archive = unrar::Archive::new(archive_path)
+fn list_rar(archive_path: &str, password: Option<&str>) -> Result<Vec<ArchiveEntry>, String> {
+    let builder = match password {
+        Some(p) if !p.is_empty() => unrar::Archive::with_password(archive_path, p),
+        _ => unrar::Archive::new(archive_path),
+    };
+    let mut archive = builder
         .open_for_listing()
         .map_err(|e| format!("Failed to open RAR archive: {:?}", e))?;
 
@@ -687,6 +777,19 @@ pub fn extract_archive(
     destination: &str,
     selected_files: Option<Vec<String>>,
 ) -> Result<usize, String> {
+    extract_archive_with_options(archive_path, destination, selected_files, None, None)
+}
+
+pub fn extract_archive_with_options(
+    archive_path: &str,
+    destination: &str,
+    selected_files: Option<Vec<String>>,
+    password: Option<&str>,
+    progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
+) -> Result<usize, String> {
+    if is_cancelled() {
+        return Err("Operation cancelled by user.".to_string());
+    }
     let dest_dir = Path::new(destination);
     if !dest_dir.exists() {
         std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
@@ -695,9 +798,9 @@ pub fn extract_archive(
     let (volumes, file_name) = resolve_archive_volumes(archive_path)?;
 
     if file_name.ends_with(".zip") {
-        extract_zip(&volumes, dest_dir, selected_files)
+        extract_zip(&volumes, dest_dir, selected_files, password, progress)
     } else if file_name.ends_with(".rar") {
-        extract_rar(archive_path, dest_dir, selected_files)
+        extract_rar(archive_path, dest_dir, selected_files, password, progress)
     } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
         extract_tar_gz(&volumes, dest_dir, selected_files)
     } else if file_name.ends_with(".tar.zst") || file_name.ends_with(".tzst") {
@@ -705,10 +808,39 @@ pub fn extract_archive(
     } else if file_name.ends_with(".tar") {
         extract_tar(&volumes, dest_dir, selected_files)
     } else if file_name.ends_with(".7z") {
-        extract_7z(&volumes, dest_dir)
+        extract_7z(&volumes, dest_dir, password, progress)
     } else {
         Err("Unsupported archive format for extraction.".to_string())
     }
+}
+
+/// 1-click "Extract Here": extracts right beside the archive into `<parent>/<archive_stem>/`.
+pub fn extract_here(
+    archive_path: &str,
+    password: Option<&str>,
+    progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
+) -> Result<(usize, String), String> {
+    let (volumes, eff_name) = resolve_archive_volumes(archive_path)?;
+    let parent = volumes[0].parent().unwrap_or_else(|| Path::new("."));
+    let stem = strip_archive_extension(&eff_name);
+    let safe_stem = stem.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let target_dir = parent.join(if safe_stem.is_empty() { "extracted" } else { &safe_stem });
+    let target_str = target_dir.to_string_lossy().to_string();
+    let count = extract_archive_with_options(archive_path, &target_str, None, password, progress)?;
+    Ok((count, target_str))
+}
+
+fn strip_archive_extension(eff_name: &str) -> &str {
+    eff_name
+        .strip_suffix(".tar.gz")
+        .or_else(|| eff_name.strip_suffix(".tar.zst"))
+        .or_else(|| eff_name.strip_suffix(".tgz"))
+        .or_else(|| eff_name.strip_suffix(".tzst"))
+        .or_else(|| eff_name.strip_suffix(".zip"))
+        .or_else(|| eff_name.strip_suffix(".7z"))
+        .or_else(|| eff_name.strip_suffix(".rar"))
+        .or_else(|| eff_name.strip_suffix(".tar"))
+        .unwrap_or(eff_name)
 }
 
 /// Extract multiple archives in one batch (e.g. `pack1.zip`, `pack2.zip`, `pack3.zip` or
@@ -718,6 +850,16 @@ pub fn extract_multiple_archives(
     archive_paths: Vec<String>,
     destination: &str,
     create_subfolders: bool,
+) -> Result<BatchExtractResult, String> {
+    extract_multiple_archives_with_options(archive_paths, destination, create_subfolders, None, None)
+}
+
+pub fn extract_multiple_archives_with_options(
+    archive_paths: Vec<String>,
+    destination: &str,
+    create_subfolders: bool,
+    password: Option<&str>,
+    progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
 ) -> Result<BatchExtractResult, String> {
     use std::collections::HashSet;
 
@@ -731,35 +873,35 @@ pub fn extract_multiple_archives(
     }
 
     let mut seen_volume_sets: HashSet<Vec<PathBuf>> = HashSet::new();
-    let mut archives_processed = 0usize;
-    let mut total_files_extracted = 0usize;
+    let mut unique_jobs: Vec<(Vec<PathBuf>, String)> = Vec::new();
     let mut errors = Vec::new();
 
     for raw_path in archive_paths {
-        let (volumes, eff_name) = match resolve_archive_volumes(&raw_path) {
-            Ok(v) => v,
-            Err(e) => {
-                errors.push(format!("{}: {}", raw_path, e));
-                continue;
+        match resolve_archive_volumes(&raw_path) {
+            Ok((volumes, eff_name)) => {
+                if seen_volume_sets.insert(volumes.clone()) {
+                    unique_jobs.push((volumes, eff_name));
+                }
             }
-        };
+            Err(e) => errors.push(format!("{}: {}", raw_path, e)),
+        }
+    }
 
-        // Deduplicate multi-part sets when the user selects .001, .002, .003 together
-        if !seen_volume_sets.insert(volumes.clone()) {
-            continue;
+    let total_jobs = unique_jobs.len().max(1);
+    let mut archives_processed = 0usize;
+    let mut total_files_extracted = 0usize;
+
+    for (idx, (volumes, eff_name)) in unique_jobs.into_iter().enumerate() {
+        if is_cancelled() {
+            errors.push("Batch extraction cancelled by user.".to_string());
+            break;
+        }
+        if let Some(cb) = progress {
+            cb(idx, total_jobs, &eff_name);
         }
 
         let target_dir = if create_subfolders {
-            let folder_stem = eff_name
-                .strip_suffix(".tar.gz")
-                .or_else(|| eff_name.strip_suffix(".tar.zst"))
-                .or_else(|| eff_name.strip_suffix(".tgz"))
-                .or_else(|| eff_name.strip_suffix(".tzst"))
-                .or_else(|| eff_name.strip_suffix(".zip"))
-                .or_else(|| eff_name.strip_suffix(".7z"))
-                .or_else(|| eff_name.strip_suffix(".rar"))
-                .or_else(|| eff_name.strip_suffix(".tar"))
-                .unwrap_or(&eff_name);
+            let folder_stem = strip_archive_extension(&eff_name);
             let safe_stem = folder_stem
                 .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
             base_dest.join(if safe_stem.is_empty() { "extracted" } else { &safe_stem })
@@ -768,14 +910,23 @@ pub fn extract_multiple_archives(
         };
 
         let first_vol = volumes[0].to_string_lossy().to_string();
-        match extract_archive(&first_vol, &target_dir.to_string_lossy(), None) {
+        match extract_archive_with_options(
+            &first_vol,
+            &target_dir.to_string_lossy(),
+            None,
+            password,
+            None,
+        ) {
             Ok(n) => {
                 archives_processed += 1;
                 total_files_extracted += n;
             }
             Err(e) => {
-                errors.push(format!("{}: {}", raw_path, e));
+                errors.push(format!("{}: {}", first_vol, e));
             }
+        }
+        if let Some(cb) = progress {
+            cb(idx + 1, total_jobs, &eff_name);
         }
     }
 
@@ -827,22 +978,44 @@ fn extract_zip(
     volumes: &[PathBuf],
     dest_dir: &Path,
     selected: Option<Vec<String>>,
+    password: Option<&str>,
+    progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
 ) -> Result<usize, String> {
     let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+    let total = archive.len();
     let mut count = 0;
 
     let filter_set: Option<std::collections::HashSet<String>> =
         selected.map(|list| list.into_iter().collect());
 
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+    for i in 0..total {
+        if is_cancelled() {
+            return Err("Operation cancelled by user.".to_string());
+        }
+        let mut entry = match password {
+            Some(pwd) if !pwd.is_empty() => archive
+                .by_index_decrypt(i, pwd.as_bytes())
+                .map_err(|e| format!("PASSWORD_REQUIRED: Invalid password or decrypt error: {}", e))?,
+            _ => match archive.by_index(i) {
+                Ok(f) => f,
+                Err(zip::result::ZipError::UnsupportedArchive(msg))
+                    if msg.to_lowercase().contains("password") || msg.to_lowercase().contains("encrypt") =>
+                {
+                    return Err("PASSWORD_REQUIRED: This ZIP archive is password-protected.".to_string());
+                }
+                Err(e) => return Err(e.to_string()),
+            },
+        };
         let entry_name = entry.name().to_string();
 
         if let Some(ref set) = filter_set {
             if !set.contains(&entry_name) {
                 continue;
             }
+        }
+        if let Some(cb) = progress {
+            cb(i + 1, total.max(1), &entry_name);
         }
 
         let out_path = sanitize_path(dest_dir, &entry_name)?;
@@ -989,33 +1162,57 @@ fn extract_tar(
     Ok(count)
 }
 
-fn extract_7z(volumes: &[PathBuf], dest_dir: &Path) -> Result<usize, String> {
+fn extract_7z(
+    volumes: &[PathBuf],
+    dest_dir: &Path,
+    password: Option<&str>,
+    progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
+) -> Result<usize, String> {
     let reader = MultiVolumeReader::open(volumes).map_err(|e| format!("Failed to open 7z volumes: {}", e))?;
+    let pwd = match password {
+        Some(p) if !p.is_empty() => sevenz_rust::Password::from(p),
+        _ => sevenz_rust::Password::empty(),
+    };
     let mut count = 0usize;
-    sevenz_rust::decompress_with_extract_fn(
-        reader,
-        dest_dir,
-        |entry, reader, _| {
-            let out_path = sanitize_path(dest_dir, entry.name())
-                .map_err(|e| sevenz_rust::Error::other(e))?;
-            if entry.is_directory() {
-                std::fs::create_dir_all(&out_path)
+    let extract_fn = |entry: &sevenz_rust::SevenZArchiveEntry, reader: &mut dyn Read, _: &PathBuf| {
+        if is_cancelled() {
+            return Err(sevenz_rust::Error::other("Operation cancelled by user."));
+        }
+        let out_path = sanitize_path(dest_dir, entry.name())
+            .map_err(|e| sevenz_rust::Error::other(e))?;
+        if entry.is_directory() {
+            std::fs::create_dir_all(&out_path)
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                std::fs::create_dir_all(parent)
                     .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            } else {
-                if let Some(parent) = out_path.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-                }
-                let mut outfile = File::create(&out_path)
-                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-                std::io::copy(reader, &mut outfile)
-                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-                count += 1;
             }
-            Ok(true)
-        },
-    )
-    .map_err(|e| format!("Failed to extract 7z archive: {}", e))?;
+            let mut outfile = File::create(&out_path)
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+            std::io::copy(reader, &mut outfile)
+                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+            count += 1;
+            if let Some(cb) = progress {
+                cb(count, count, entry.name());
+            }
+        }
+        Ok(true)
+    };
+
+    let res = if password.map(|p| !p.is_empty()).unwrap_or(false) {
+        sevenz_rust::decompress_with_extract_fn_and_password(reader, dest_dir, pwd, extract_fn)
+    } else {
+        sevenz_rust::decompress_with_extract_fn(reader, dest_dir, extract_fn)
+    };
+    res.map_err(|e| {
+        let msg = e.to_string();
+        if msg.to_lowercase().contains("password") || msg.to_lowercase().contains("decrypt") {
+            format!("PASSWORD_REQUIRED: {}", msg)
+        } else {
+            format!("Failed to extract 7z archive: {}", msg)
+        }
+    })?;
     Ok(count)
 }
 
@@ -1023,12 +1220,21 @@ fn extract_rar(
     archive_path: &str,
     dest_dir: &Path,
     _selected: Option<Vec<String>>,
+    password: Option<&str>,
+    progress: Option<&(dyn Fn(usize, usize, &str) + Send + Sync)>,
 ) -> Result<usize, String> {
-    let mut archive = unrar::Archive::new(archive_path)
+    let builder = match password {
+        Some(p) if !p.is_empty() => unrar::Archive::with_password(archive_path, p),
+        _ => unrar::Archive::new(archive_path),
+    };
+    let mut archive = builder
         .open_for_processing()
         .map_err(|e| format!("Failed to open RAR archive: {:?}", e))?;
     let mut count = 0;
     while let Some(header) = archive.read_header().map_err(|e| format!("{:?}", e))? {
+        if is_cancelled() {
+            return Err("Operation cancelled by user.".to_string());
+        }
         let entry_name = header.entry().filename.to_string_lossy().to_string();
         let out_path = sanitize_path(dest_dir, &entry_name)?;
         if header.entry().is_directory() {
@@ -1040,6 +1246,9 @@ fn extract_rar(
             }
             archive = header.extract_to(&out_path).map_err(|e| format!("{:?}", e))?;
             count += 1;
+            if let Some(cb) = progress {
+                cb(count, count, &entry_name);
+            }
         }
     }
     Ok(count)
@@ -1051,21 +1260,51 @@ pub fn create_archive(
     source_paths: Vec<String>,
     compression_level: u32,
 ) -> Result<usize, String> {
-    match format.to_lowercase().as_str() {
-        "zip" => create_zip(output_path, source_paths, compression_level),
-        "tar.gz" | "tgz" => create_tar_gz(output_path, source_paths, compression_level),
-        "tar.zst" | "tzst" => create_tar_zst(output_path, source_paths, compression_level),
-        "7z" => create_7z(output_path, source_paths),
-        _ => Err(format!("Unsupported format: {}", format)),
-    }
+    create_archive_with_options(output_path, format, source_paths, compression_level, None, None)
 }
 
-fn create_zip(output_path: &str, source_paths: Vec<String>, _level: u32) -> Result<usize, String> {
+pub fn create_archive_with_options(
+    output_path: &str,
+    format: &str,
+    source_paths: Vec<String>,
+    compression_level: u32,
+    password: Option<&str>,
+    split_size_mb: Option<u64>,
+) -> Result<usize, String> {
+    let count = match format.to_lowercase().as_str() {
+        "zip" => create_zip(output_path, source_paths, compression_level, password)?,
+        "tar.gz" | "tgz" => create_tar_gz(output_path, source_paths, compression_level)?,
+        "tar.zst" | "tzst" => create_tar_zst(output_path, source_paths, compression_level)?,
+        "7z" => create_7z(output_path, source_paths)?,
+        _ => return Err(format!("Unsupported format: {}", format)),
+    };
+
+    if let Some(mb) = split_size_mb {
+        if mb > 0 {
+            let chunk_bytes = mb.saturating_mul(1024 * 1024);
+            split_file_into_volumes(Path::new(output_path), chunk_bytes)?;
+        }
+    }
+
+    Ok(count)
+}
+
+fn create_zip(
+    output_path: &str,
+    source_paths: Vec<String>,
+    _level: u32,
+    password: Option<&str>,
+) -> Result<usize, String> {
     let file = File::create(output_path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipWriter::new(file);
-    let options = zip::write::SimpleFileOptions::default()
+    let mut options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
         .unix_permissions(0o755);
+    if let Some(pwd) = password {
+        if !pwd.is_empty() {
+            options = options.with_aes_encryption(zip::AesMode::Aes256, pwd);
+        }
+    }
 
     let mut count = 0;
 
@@ -1338,6 +1577,38 @@ mod tests {
         assert_eq!(batch_res.archives_processed, 2);
         assert_eq!(batch_res.total_files_extracted, 2);
         assert!(batch_res.errors.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn encrypted_zip_and_extract_here_roundtrip() {
+        let base = std::env::temp_dir().join(format!("genesis_archive_enc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let src = base.join("secret.txt");
+        let secret_body = "Top secret GenesisArchive Pro AES-256 payload!";
+        std::fs::write(&src, secret_body).unwrap();
+
+        let enc_zip = base.join("locked.zip");
+        create_archive_with_options(
+            enc_zip.to_str().unwrap(),
+            "zip",
+            vec![src.to_string_lossy().to_string()],
+            3,
+            Some("my-strong-pass"),
+            None,
+        )
+        .unwrap();
+
+        // Extracting without password must fail with PASSWORD_REQUIRED
+        let err = extract_here(enc_zip.to_str().unwrap(), None, None).unwrap_err();
+        assert!(err.contains("PASSWORD_REQUIRED"), "Expected PASSWORD_REQUIRED, got: {}", err);
+
+        // Extracting with correct password via extract_here must succeed into base/locked/
+        let (count, out_dir) = extract_here(enc_zip.to_str().unwrap(), Some("my-strong-pass"), None).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(std::fs::read_to_string(Path::new(&out_dir).join("secret.txt")).unwrap(), secret_body);
 
         let _ = std::fs::remove_dir_all(&base);
     }

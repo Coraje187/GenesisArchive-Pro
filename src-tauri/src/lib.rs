@@ -1,10 +1,16 @@
 pub mod archive;
 
-pub use archive::{ArchiveEntry, BatchExtractResult, BenchmarkResult, FilePreview, SecurityReport};
+pub use archive::{ArchiveEntry, BatchExtractResult, BenchmarkResult, FilePreview, ProgressPayload, SecurityReport};
+use tauri::Emitter;
 
 #[tauri::command]
-fn list_archive(archive_path: String) -> Result<Vec<ArchiveEntry>, String> {
-    archive::list_archive(&archive_path)
+fn cancel_operation() {
+    archive::request_cancel();
+}
+
+#[tauri::command]
+fn list_archive(archive_path: String, password: Option<String>) -> Result<Vec<ArchiveEntry>, String> {
+    archive::list_archive_with_password(&archive_path, password.as_deref())
 }
 
 #[tauri::command]
@@ -19,31 +25,146 @@ fn get_file_preview(archive_path: String, file_inside: String, max_bytes: Option
 }
 
 #[tauri::command]
-fn extract_archive(
+async fn extract_archive(
+    app: tauri::AppHandle,
     archive_path: String,
     destination: String,
     selected_files: Option<Vec<String>>,
+    password: Option<String>,
 ) -> Result<usize, String> {
-    archive::extract_archive(&archive_path, &destination, selected_files)
+    archive::reset_cancel();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cb = |current: usize, total: usize, file: &str| {
+            let pct = if total > 0 { ((current * 100) / total).min(100) as u8 } else { 0 };
+            let _ = app.emit(
+                "archive-progress",
+                ProgressPayload {
+                    operation: "Extracting".to_string(),
+                    current,
+                    total,
+                    current_file: file.to_string(),
+                    percent: pct,
+                },
+            );
+        };
+        archive::extract_archive_with_options(
+            &archive_path,
+            &destination,
+            selected_files,
+            password.as_deref(),
+            Some(&cb),
+        )
+    })
+    .await
+    .map_err(|e| format!("Extraction task failed: {}", e))?
 }
 
 #[tauri::command]
-fn extract_multiple_archives(
+async fn extract_here(
+    app: tauri::AppHandle,
+    archive_path: String,
+    password: Option<String>,
+) -> Result<(usize, String), String> {
+    archive::reset_cancel();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cb = |current: usize, total: usize, file: &str| {
+            let pct = if total > 0 { ((current * 100) / total).min(100) as u8 } else { 0 };
+            let _ = app.emit(
+                "archive-progress",
+                ProgressPayload {
+                    operation: "Extracting Here".to_string(),
+                    current,
+                    total,
+                    current_file: file.to_string(),
+                    percent: pct,
+                },
+            );
+        };
+        archive::extract_here(&archive_path, password.as_deref(), Some(&cb))
+    })
+    .await
+    .map_err(|e| format!("Extract Here task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn extract_multiple_archives(
+    app: tauri::AppHandle,
     archive_paths: Vec<String>,
     destination: String,
     create_subfolders: Option<bool>,
+    password: Option<String>,
 ) -> Result<BatchExtractResult, String> {
-    archive::extract_multiple_archives(archive_paths, &destination, create_subfolders.unwrap_or(true))
+    archive::reset_cancel();
+    tauri::async_runtime::spawn_blocking(move || {
+        let cb = |current: usize, total: usize, file: &str| {
+            let pct = if total > 0 { ((current * 100) / total).min(100) as u8 } else { 0 };
+            let _ = app.emit(
+                "archive-progress",
+                ProgressPayload {
+                    operation: "Batch Extracting".to_string(),
+                    current,
+                    total,
+                    current_file: file.to_string(),
+                    percent: pct,
+                },
+            );
+        };
+        archive::extract_multiple_archives_with_options(
+            archive_paths,
+            &destination,
+            create_subfolders.unwrap_or(true),
+            password.as_deref(),
+            Some(&cb),
+        )
+    })
+    .await
+    .map_err(|e| format!("Batch extraction task failed: {}", e))?
 }
 
 #[tauri::command]
-fn create_archive(
+async fn create_archive(
+    app: tauri::AppHandle,
     output_path: String,
     format: String,
     source_paths: Vec<String>,
     compression_level: Option<u32>,
+    password: Option<String>,
+    split_size_mb: Option<u64>,
 ) -> Result<usize, String> {
-    archive::create_archive(&output_path, &format, source_paths, compression_level.unwrap_or(3))
+    archive::reset_cancel();
+    let _ = app.emit(
+        "archive-progress",
+        ProgressPayload {
+            operation: "Creating Archive".to_string(),
+            current: 0,
+            total: source_paths.len().max(1),
+            current_file: output_path.clone(),
+            percent: 15,
+        },
+    );
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        archive::create_archive_with_options(
+            &output_path,
+            &format,
+            source_paths,
+            compression_level.unwrap_or(3),
+            password.as_deref(),
+            split_size_mb,
+        )
+    })
+    .await
+    .map_err(|e| format!("Create archive task failed: {}", e))?;
+    let _ = app.emit(
+        "archive-progress",
+        ProgressPayload {
+            operation: "Creating Archive".to_string(),
+            current: 1,
+            total: 1,
+            current_file: "Done".to_string(),
+            percent: 100,
+        },
+    );
+    res
 }
 
 #[tauri::command]
@@ -158,10 +279,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
+            cancel_operation,
             list_archive,
             get_security_report,
             get_file_preview,
             extract_archive,
+            extract_here,
             extract_multiple_archives,
             create_archive,
             pick_archive_file,
