@@ -275,6 +275,33 @@ export default function App() {
     }
   };
 
+  const handleBatchExtract = async () => {
+    try {
+      const files = await invoke<string[]>("pick_multiple_archive_files");
+      if (!files || files.length === 0) return;
+      const dest = await invoke<string | null>("pick_destination_folder");
+      if (!dest) return;
+      const result = await invoke<{
+        archives_processed: number;
+        total_files_extracted: number;
+        errors: string[];
+      }>("extract_multiple_archives", {
+        archivePaths: files,
+        destination: dest,
+        createSubfolders: true,
+      });
+      const errMsg =
+        result.errors && result.errors.length > 0
+          ? `\n\nWarnings/Errors:\n${result.errors.join("\n")}`
+          : "";
+      alert(
+        `Batch extraction complete!\nProcessed ${result.archives_processed} archive(s) (${result.total_files_extracted} files) into:\n${dest}${errMsg}`
+      );
+    } catch (err) {
+      alert(`Batch extraction failed: ${err}`);
+    }
+  };
+
   const handlePickFilesToCompress = async () => {
     const files = await invoke<string[]>("pick_source_files");
     if (files && files.length > 0) {
@@ -471,6 +498,14 @@ export default function App() {
           onClick={handleExtractAll}
         >
           <DownloadCloud size={16} /> Extract All
+        </button>
+
+        <button
+          className="btn-tool"
+          onClick={handleBatchExtract}
+          title="Select multiple .zip, .7z, .rar, or split (.001/.002/.003) archives to extract at once"
+        >
+          <DownloadCloud size={16} /> Batch Extract
         </button>
 
         {activeTab.selectedEntry && !activeTab.selectedEntry.is_dir && (

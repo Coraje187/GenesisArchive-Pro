@@ -1,8 +1,177 @@
 use std::fs::File;
-use std::io::{Read, Write, Cursor};
+use std::io::{self, Read, Seek, SeekFrom, Write, Cursor};
 use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchExtractResult {
+    pub archives_processed: usize,
+    pub total_files_extracted: usize,
+    pub errors: Vec<String>,
+}
+
+/// Zero-copy virtual reader over one or more sequential volume files (e.g. `.7z.001`, `.7z.002`,
+/// `.7z.003`, `.zip.001`, `.zip.002`, or `.z01` + `.z02` + `.zip`).
+pub struct MultiVolumeReader {
+    files: Vec<File>,
+    offsets: Vec<u64>,
+    total_len: u64,
+    pos: u64,
+}
+
+impl MultiVolumeReader {
+    pub fn open(paths: &[PathBuf]) -> io::Result<Self> {
+        let mut files = Vec::with_capacity(paths.len());
+        let mut offsets = Vec::with_capacity(paths.len());
+        let mut total = 0u64;
+        for p in paths {
+            let f = File::open(p)?;
+            let len = f.metadata()?.len();
+            offsets.push(total);
+            total = total.saturating_add(len);
+            files.push(f);
+        }
+        Ok(Self {
+            files,
+            offsets,
+            total_len: total,
+            pos: 0,
+        })
+    }
+
+    pub fn total_len(&self) -> u64 {
+        self.total_len
+    }
+
+    fn locate(&self, offset: u64) -> Option<(usize, u64)> {
+        if offset >= self.total_len || self.files.is_empty() {
+            return None;
+        }
+        let idx = match self.offsets.binary_search(&offset) {
+            Ok(i) => i,
+            Err(i) => i.saturating_sub(1),
+        };
+        Some((idx, offset - self.offsets[idx]))
+    }
+}
+
+impl Read for MultiVolumeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_len {
+            return Ok(0);
+        }
+        let mut total_read = 0usize;
+        while total_read < buf.len() && self.pos < self.total_len {
+            let Some((idx, local_off)) = self.locate(self.pos) else {
+                break;
+            };
+            let f = &mut self.files[idx];
+            f.seek(SeekFrom::Start(local_off))?;
+            let n = f.read(&mut buf[total_read..])?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+            self.pos += n as u64;
+        }
+        Ok(total_read)
+    }
+}
+
+impl Seek for MultiVolumeReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let next: i128 = match style {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::End(n) => (self.total_len as i128) + (n as i128),
+            SeekFrom::Current(n) => (self.pos as i128) + (n as i128),
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
+/// Detect whether `archive_path` belongs to a multi-part split archive (`.001`/`.002`/`.003` or
+/// `.z01`/`.z02` + `.zip`) and return `(ordered_volume_paths, effective_lowercase_filename)`.
+pub fn resolve_archive_volumes(archive_path: &str) -> Result<(Vec<PathBuf>, String), String> {
+    let path = Path::new(archive_path);
+    if !path.exists() {
+        return Err(format!("Archive does not exist: {}", archive_path));
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let raw_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| format!("Invalid archive filename: {}", archive_path))?;
+
+    // Case 1: Numeric split volumes (e.g. archive.7z.001, archive.zip.001, archive.tar.gz.001)
+    if let Some((base_name, ext)) = raw_name.rsplit_once('.') {
+        if ext.len() >= 2 && ext.len() <= 4 && ext.chars().all(|c| c.is_ascii_digit()) {
+            let width = ext.len();
+            let mut volumes = Vec::new();
+            for idx in 1..=9999usize {
+                let candidate = parent.join(format!("{}.{:0width$}", base_name, idx, width = width));
+                if candidate.exists() && candidate.is_file() {
+                    volumes.push(candidate);
+                } else {
+                    break;
+                }
+            }
+            if !volumes.is_empty() {
+                return Ok((volumes, base_name.to_lowercase()));
+            }
+        }
+    }
+
+    // Case 2: PKZIP split volumes (archive.z01, archive.z02, ..., archive.zip)
+    let lower = raw_name.to_lowercase();
+    let z_split_stem: Option<String> = if lower.ends_with(".zip") {
+        let stem = &raw_name[..raw_name.len() - 4];
+        let first_z = parent.join(format!("{}.z01", stem));
+        if first_z.exists() {
+            Some(stem.to_string())
+        } else {
+            None
+        }
+    } else if let Some((stem, ext)) = raw_name.rsplit_once('.') {
+        let ext_lower = ext.to_lowercase();
+        if ext_lower.starts_with('z')
+            && ext_lower.len() >= 3
+            && ext_lower[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            Some(stem.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(stem) = z_split_stem {
+        let mut volumes = Vec::new();
+        for idx in 1..=999usize {
+            let candidate = parent.join(format!("{}.z{:02}", stem, idx));
+            if candidate.exists() && candidate.is_file() {
+                volumes.push(candidate);
+            } else {
+                break;
+            }
+        }
+        let final_zip = parent.join(format!("{}.zip", stem));
+        if !volumes.is_empty() && final_zip.exists() && final_zip.is_file() {
+            volumes.push(final_zip);
+            return Ok((volumes, format!("{}.zip", stem.to_lowercase())));
+        }
+    }
+
+    Ok((vec![path.to_path_buf()], lower))
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchiveEntry {
@@ -73,30 +242,27 @@ fn format_date(dt: Option<zip::DateTime>) -> String {
 }
 
 pub fn list_archive(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
-    let path = Path::new(archive_path);
-    if !path.exists() {
-        return Err(format!("Archive does not exist: {}", archive_path));
-    }
-
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    let (volumes, file_name) = resolve_archive_volumes(archive_path)?;
 
     if file_name.ends_with(".zip") {
-        list_zip(archive_path)
+        list_zip(&volumes)
     } else if file_name.ends_with(".rar") {
         list_rar(archive_path)
     } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
-        list_tar_gz(archive_path)
+        list_tar_gz(&volumes)
     } else if file_name.ends_with(".tar.zst") || file_name.ends_with(".tzst") {
-        list_tar_zst(archive_path)
+        list_tar_zst(&volumes)
     } else if file_name.ends_with(".tar") {
-        list_tar(archive_path)
+        list_tar(&volumes)
     } else if file_name.ends_with(".7z") {
-        list_7z(archive_path)
+        list_7z(&volumes)
     } else {
-        // Fallback: try zip first, then tar
-        if let Ok(entries) = list_zip(archive_path) {
+        // Fallback: try zip, then 7z, then tar
+        if let Ok(entries) = list_zip(&volumes) {
             Ok(entries)
-        } else if let Ok(entries) = list_tar(archive_path) {
+        } else if let Ok(entries) = list_7z(&volumes) {
+            Ok(entries)
+        } else if let Ok(entries) = list_tar(&volumes) {
             Ok(entries)
         } else {
             Err("Unsupported archive format or corrupt file.".to_string())
@@ -104,9 +270,9 @@ pub fn list_archive(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
     }
 }
 
-fn list_zip(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
-    let file = File::open(archive_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("Invalid ZIP archive: {}", e))?;
+fn list_zip(volumes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("Invalid ZIP archive: {}", e))?;
     let mut entries = Vec::new();
 
     for i in 0..archive.len() {
@@ -140,9 +306,9 @@ fn list_zip(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
     Ok(entries)
 }
 
-fn list_tar(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
-    let file = File::open(archive_path).map_err(|e| e.to_string())?;
-    let mut archive = tar::Archive::new(file);
+fn list_tar(volumes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let mut archive = tar::Archive::new(reader);
     let mut entries = Vec::new();
 
     for entry_res in archive.entries().map_err(|e| e.to_string())? {
@@ -177,9 +343,9 @@ fn list_tar(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
     Ok(entries)
 }
 
-fn list_tar_gz(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
-    let file = File::open(archive_path).map_err(|e| e.to_string())?;
-    let gz = flate2::read::GzDecoder::new(file);
+fn list_tar_gz(volumes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let gz = flate2::read::GzDecoder::new(reader);
     let mut archive = tar::Archive::new(gz);
     let mut entries = Vec::new();
 
@@ -215,9 +381,9 @@ fn list_tar_gz(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
     Ok(entries)
 }
 
-fn list_tar_zst(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
-    let file = File::open(archive_path).map_err(|e| e.to_string())?;
-    let zst = zstd::Decoder::new(file).map_err(|e| e.to_string())?;
+fn list_tar_zst(volumes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let zst = zstd::Decoder::new(reader).map_err(|e| e.to_string())?;
     let mut archive = tar::Archive::new(zst);
     let mut entries = Vec::new();
 
@@ -253,9 +419,10 @@ fn list_tar_zst(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
     Ok(entries)
 }
 
-fn list_7z(archive_path: &str) -> Result<Vec<ArchiveEntry>, String> {
-    let path = Path::new(archive_path);
-    let reader = sevenz_rust::SevenZReader::open(path, sevenz_rust::Password::empty())
+fn list_7z(volumes: &[PathBuf]) -> Result<Vec<ArchiveEntry>, String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| format!("Failed to open 7z volumes: {}", e))?;
+    let total_len = reader.total_len();
+    let reader = sevenz_rust::SevenZReader::new(reader, total_len, sevenz_rust::Password::empty())
         .map_err(|e| format!("Failed to read 7z: {}", e))?;
 
     let mut entries = Vec::new();
@@ -394,22 +561,21 @@ pub fn analyze_security(archive_path: &str) -> Result<SecurityReport, String> {
 }
 
 pub fn get_file_preview(archive_path: &str, file_inside: &str, max_bytes: usize) -> Result<FilePreview, String> {
-    let path = Path::new(archive_path);
-    let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_lowercase();
+    let (volumes, file_name) = resolve_archive_volumes(archive_path)?;
 
     let mut buffer = Vec::new();
     let mut file_size: u64 = 0;
 
     if file_name.ends_with(".zip") {
-        let file = File::open(archive_path).map_err(|e| e.to_string())?;
-        let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+        let reader = MultiVolumeReader::open(&volumes).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
         let mut target = archive.by_name(file_inside).map_err(|e| format!("Entry not found: {}", e))?;
         file_size = target.size();
         let mut limited = (&mut target).take(max_bytes as u64);
         limited.read_to_end(&mut buffer).map_err(|e| e.to_string())?;
     } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
-        let file = File::open(archive_path).map_err(|e| e.to_string())?;
-        let gz = flate2::read::GzDecoder::new(file);
+        let reader = MultiVolumeReader::open(&volumes).map_err(|e| e.to_string())?;
+        let gz = flate2::read::GzDecoder::new(reader);
         let mut archive = tar::Archive::new(gz);
         for entry_res in archive.entries().map_err(|e| e.to_string())? {
             let mut entry = entry_res.map_err(|e| e.to_string())?;
@@ -526,27 +692,98 @@ pub fn extract_archive(
         std::fs::create_dir_all(dest_dir).map_err(|e| e.to_string())?;
     }
 
-    let file_name = Path::new(archive_path)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
+    let (volumes, file_name) = resolve_archive_volumes(archive_path)?;
 
     if file_name.ends_with(".zip") {
-        extract_zip(archive_path, dest_dir, selected_files)
+        extract_zip(&volumes, dest_dir, selected_files)
     } else if file_name.ends_with(".rar") {
         extract_rar(archive_path, dest_dir, selected_files)
     } else if file_name.ends_with(".tar.gz") || file_name.ends_with(".tgz") {
-        extract_tar_gz(archive_path, dest_dir, selected_files)
+        extract_tar_gz(&volumes, dest_dir, selected_files)
     } else if file_name.ends_with(".tar.zst") || file_name.ends_with(".tzst") {
-        extract_tar_zst(archive_path, dest_dir, selected_files)
+        extract_tar_zst(&volumes, dest_dir, selected_files)
     } else if file_name.ends_with(".tar") {
-        extract_tar(archive_path, dest_dir, selected_files)
+        extract_tar(&volumes, dest_dir, selected_files)
     } else if file_name.ends_with(".7z") {
-        extract_7z(archive_path, dest_dir)
+        extract_7z(&volumes, dest_dir)
     } else {
         Err("Unsupported archive format for extraction.".to_string())
     }
+}
+
+/// Extract multiple archives in one batch (e.g. `pack1.zip`, `pack2.zip`, `pack3.zip` or
+/// `mod1.7z`, `mod2.7z`). Automatically deduplicates sibling split volumes (`foo.7z.001`,
+/// `foo.7z.002`, `foo.7z.003`) so each multi-part archive is extracted once.
+pub fn extract_multiple_archives(
+    archive_paths: Vec<String>,
+    destination: &str,
+    create_subfolders: bool,
+) -> Result<BatchExtractResult, String> {
+    use std::collections::HashSet;
+
+    if archive_paths.is_empty() {
+        return Err("No archive files provided.".to_string());
+    }
+
+    let base_dest = Path::new(destination);
+    if !base_dest.exists() {
+        std::fs::create_dir_all(base_dest).map_err(|e| e.to_string())?;
+    }
+
+    let mut seen_volume_sets: HashSet<Vec<PathBuf>> = HashSet::new();
+    let mut archives_processed = 0usize;
+    let mut total_files_extracted = 0usize;
+    let mut errors = Vec::new();
+
+    for raw_path in archive_paths {
+        let (volumes, eff_name) = match resolve_archive_volumes(&raw_path) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("{}: {}", raw_path, e));
+                continue;
+            }
+        };
+
+        // Deduplicate multi-part sets when the user selects .001, .002, .003 together
+        if !seen_volume_sets.insert(volumes.clone()) {
+            continue;
+        }
+
+        let target_dir = if create_subfolders {
+            let folder_stem = eff_name
+                .strip_suffix(".tar.gz")
+                .or_else(|| eff_name.strip_suffix(".tar.zst"))
+                .or_else(|| eff_name.strip_suffix(".tgz"))
+                .or_else(|| eff_name.strip_suffix(".tzst"))
+                .or_else(|| eff_name.strip_suffix(".zip"))
+                .or_else(|| eff_name.strip_suffix(".7z"))
+                .or_else(|| eff_name.strip_suffix(".rar"))
+                .or_else(|| eff_name.strip_suffix(".tar"))
+                .unwrap_or(&eff_name);
+            let safe_stem = folder_stem
+                .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+            base_dest.join(if safe_stem.is_empty() { "extracted" } else { &safe_stem })
+        } else {
+            base_dest.to_path_buf()
+        };
+
+        let first_vol = volumes[0].to_string_lossy().to_string();
+        match extract_archive(&first_vol, &target_dir.to_string_lossy(), None) {
+            Ok(n) => {
+                archives_processed += 1;
+                total_files_extracted += n;
+            }
+            Err(e) => {
+                errors.push(format!("{}: {}", raw_path, e));
+            }
+        }
+    }
+
+    Ok(BatchExtractResult {
+        archives_processed,
+        total_files_extracted,
+        errors,
+    })
 }
 
 fn sanitize_path(base: &Path, relative: &str) -> Result<PathBuf, String> {
@@ -587,12 +824,12 @@ fn is_safe_tar_entry_type(entry_type: tar::EntryType) -> bool {
 }
 
 fn extract_zip(
-    archive_path: &str,
+    volumes: &[PathBuf],
     dest_dir: &Path,
     selected: Option<Vec<String>>,
 ) -> Result<usize, String> {
-    let file = File::open(archive_path).map_err(|e| e.to_string())?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
     let mut count = 0;
 
     let filter_set: Option<std::collections::HashSet<String>> =
@@ -628,12 +865,12 @@ fn extract_zip(
 }
 
 fn extract_tar_gz(
-    archive_path: &str,
+    volumes: &[PathBuf],
     dest_dir: &Path,
     selected: Option<Vec<String>>,
 ) -> Result<usize, String> {
-    let file = File::open(archive_path).map_err(|e| e.to_string())?;
-    let gz = flate2::read::GzDecoder::new(file);
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let gz = flate2::read::GzDecoder::new(reader);
     let mut archive = tar::Archive::new(gz);
     let mut count = 0;
 
@@ -670,12 +907,12 @@ fn extract_tar_gz(
 }
 
 fn extract_tar_zst(
-    archive_path: &str,
+    volumes: &[PathBuf],
     dest_dir: &Path,
     selected: Option<Vec<String>>,
 ) -> Result<usize, String> {
-    let file = File::open(archive_path).map_err(|e| e.to_string())?;
-    let zst = zstd::Decoder::new(file).map_err(|e| e.to_string())?;
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let zst = zstd::Decoder::new(reader).map_err(|e| e.to_string())?;
     let mut archive = tar::Archive::new(zst);
     let mut count = 0;
 
@@ -712,12 +949,12 @@ fn extract_tar_zst(
 }
 
 fn extract_tar(
-    archive_path: &str,
+    volumes: &[PathBuf],
     dest_dir: &Path,
     selected: Option<Vec<String>>,
 ) -> Result<usize, String> {
-    let file = File::open(archive_path).map_err(|e| e.to_string())?;
-    let mut archive = tar::Archive::new(file);
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let mut archive = tar::Archive::new(reader);
     let mut count = 0;
 
     let filter_set: Option<std::collections::HashSet<String>> =
@@ -752,27 +989,32 @@ fn extract_tar(
     Ok(count)
 }
 
-fn extract_7z(archive_path: &str, dest_dir: &Path) -> Result<usize, String> {
+fn extract_7z(volumes: &[PathBuf], dest_dir: &Path) -> Result<usize, String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| format!("Failed to open 7z volumes: {}", e))?;
     let mut count = 0usize;
-    sevenz_rust::decompress_file_with_extract_fn(archive_path, dest_dir, |entry, reader, _| {
-        let out_path = sanitize_path(dest_dir, entry.name())
-            .map_err(|e| sevenz_rust::Error::other(e))?;
-        if entry.is_directory() {
-            std::fs::create_dir_all(&out_path)
-                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                std::fs::create_dir_all(parent)
+    sevenz_rust::decompress_with_extract_fn(
+        reader,
+        dest_dir,
+        |entry, reader, _| {
+            let out_path = sanitize_path(dest_dir, entry.name())
+                .map_err(|e| sevenz_rust::Error::other(e))?;
+            if entry.is_directory() {
+                std::fs::create_dir_all(&out_path)
                     .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+                }
+                let mut outfile = File::create(&out_path)
+                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+                std::io::copy(reader, &mut outfile)
+                    .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
+                count += 1;
             }
-            let mut outfile = File::create(&out_path)
-                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            std::io::copy(reader, &mut outfile)
-                .map_err(|e| sevenz_rust::Error::other(e.to_string()))?;
-            count += 1;
-        }
-        Ok(true)
-    })
+            Ok(true)
+        },
+    )
     .map_err(|e| format!("Failed to extract 7z archive: {}", e))?;
     Ok(count)
 }
@@ -1009,3 +1251,95 @@ pub fn benchmark_compression(data_size_mb: f64) -> Vec<BenchmarkResult> {
 
     results
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_split_zip_and_split_7z_and_batch_deduplicates() {
+        let base = std::env::temp_dir().join(format!("genesis_archive_split_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let sample_file = src_dir.join("hello.txt");
+        let payload = "GenesisArchive Pro multi-part test payload!\n".repeat(40);
+        std::fs::write(&sample_file, &payload).unwrap();
+
+        // 1. Create a real ZIP, split it into .zip.001, .zip.002, .zip.003
+        let full_zip = base.join("bundle.zip");
+        create_archive(
+            full_zip.to_str().unwrap(),
+            "zip",
+            vec![sample_file.to_string_lossy().to_string()],
+            3,
+        )
+        .unwrap();
+        let zip_bytes = std::fs::read(&full_zip).unwrap();
+        let chunk = (zip_bytes.len() / 3).max(1);
+        std::fs::write(base.join("split.zip.001"), &zip_bytes[..chunk]).unwrap();
+        std::fs::write(base.join("split.zip.002"), &zip_bytes[chunk..chunk * 2]).unwrap();
+        std::fs::write(base.join("split.zip.003"), &zip_bytes[chunk * 2..]).unwrap();
+
+        // Opening from part .002 must automatically resolve all 3 volumes
+        let zip_entries = list_archive(base.join("split.zip.002").to_str().unwrap()).unwrap();
+        assert_eq!(zip_entries.len(), 1);
+        let zip_out = base.join("out_zip");
+        let n_zip = extract_archive(
+            base.join("split.zip.002").to_str().unwrap(),
+            zip_out.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(n_zip, 1);
+        assert_eq!(std::fs::read_to_string(zip_out.join("hello.txt")).unwrap(), payload);
+
+        // 2. Create a real 7z, split it into .7z.001, .7z.002, .7z.003
+        let full_7z = base.join("bundle.7z");
+        create_archive(
+            full_7z.to_str().unwrap(),
+            "7z",
+            vec![sample_file.to_string_lossy().to_string()],
+            3,
+        )
+        .unwrap();
+        let sz_bytes = std::fs::read(&full_7z).unwrap();
+        let sz_chunk = (sz_bytes.len() / 3).max(1);
+        std::fs::write(base.join("split.7z.001"), &sz_bytes[..sz_chunk]).unwrap();
+        std::fs::write(base.join("split.7z.002"), &sz_bytes[sz_chunk..sz_chunk * 2]).unwrap();
+        std::fs::write(base.join("split.7z.003"), &sz_bytes[sz_chunk * 2..]).unwrap();
+
+        let sz_entries = list_archive(base.join("split.7z.001").to_str().unwrap()).unwrap();
+        assert_eq!(sz_entries.len(), 1);
+        let sz_out = base.join("out_7z");
+        let n_7z = extract_archive(
+            base.join("split.7z.001").to_str().unwrap(),
+            sz_out.to_str().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(n_7z, 1);
+        assert_eq!(std::fs::read_to_string(sz_out.join("hello.txt")).unwrap(), payload);
+
+        // 3. Batch extract: passing split.zip.001 + split.zip.002 + split.7z.001 + split.7z.003
+        // should deduplicate to 2 archives and extract both cleanly into subfolders!
+        let batch_out = base.join("out_batch");
+        let batch_res = extract_multiple_archives(
+            vec![
+                base.join("split.zip.001").to_string_lossy().to_string(),
+                base.join("split.zip.002").to_string_lossy().to_string(),
+                base.join("split.7z.001").to_string_lossy().to_string(),
+                base.join("split.7z.003").to_string_lossy().to_string(),
+            ],
+            batch_out.to_str().unwrap(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(batch_res.archives_processed, 2);
+        assert_eq!(batch_res.total_files_extracted, 2);
+        assert!(batch_res.errors.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+

@@ -1,6 +1,6 @@
 pub mod archive;
 
-pub use archive::{ArchiveEntry, BenchmarkResult, FilePreview, SecurityReport};
+pub use archive::{ArchiveEntry, BatchExtractResult, BenchmarkResult, FilePreview, SecurityReport};
 
 #[tauri::command]
 fn list_archive(archive_path: String) -> Result<Vec<ArchiveEntry>, String> {
@@ -28,6 +28,15 @@ fn extract_archive(
 }
 
 #[tauri::command]
+fn extract_multiple_archives(
+    archive_paths: Vec<String>,
+    destination: String,
+    create_subfolders: Option<bool>,
+) -> Result<BatchExtractResult, String> {
+    archive::extract_multiple_archives(archive_paths, &destination, create_subfolders.unwrap_or(true))
+}
+
+#[tauri::command]
 fn create_archive(
     output_path: String,
     format: String,
@@ -41,12 +50,15 @@ fn create_archive(
 fn pick_archive_file() -> Option<String> {
     let file = rfd::FileDialog::new()
         .add_filter(
-            "All Supported Archives (*.rar, *.zip, *.7z, *.tar...)",
+            "All Supported Archives (*.rar, *.zip, *.7z, *.001, *.z01, *.tar...)",
             &[
                 "rar", "zip", "7z", "tar", "gz", "tgz", "zst", "tzst",
+                "001", "002", "003", "z01", "z02",
                 "RAR", "ZIP", "7Z", "TAR", "GZ", "TGZ", "ZST", "TZST",
+                "Z01", "Z02",
             ],
         )
+        .add_filter("Split / Multi-Part Archives (*.001, *.z01)", &["001", "002", "003", "z01", "z02"])
         .add_filter("WinRAR Archives (*.rar)", &["rar", "RAR"])
         .add_filter("ZIP Archives (*.zip)", &["zip", "ZIP"])
         .add_filter("7-Zip Archives (*.7z)", &["7z", "7Z"])
@@ -55,6 +67,27 @@ fn pick_archive_file() -> Option<String> {
         .pick_file();
 
     file.map(|p| p.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn pick_multiple_archive_files() -> Vec<String> {
+    let files = rfd::FileDialog::new()
+        .add_filter(
+            "All Supported Archives (*.rar, *.zip, *.7z, *.001, *.z01, *.tar...)",
+            &[
+                "rar", "zip", "7z", "tar", "gz", "tgz", "zst", "tzst",
+                "001", "002", "003", "z01", "z02",
+                "RAR", "ZIP", "7Z", "TAR", "GZ", "TGZ", "ZST", "TZST",
+                "Z01", "Z02",
+            ],
+        )
+        .add_filter("All Files (*.*)", &["*"])
+        .pick_files();
+
+    match files {
+        Some(paths) => paths.into_iter().map(|p| p.to_string_lossy().to_string()).collect(),
+        None => Vec::new(),
+    }
 }
 
 #[tauri::command]
@@ -129,8 +162,10 @@ pub fn run() {
             get_security_report,
             get_file_preview,
             extract_archive,
+            extract_multiple_archives,
             create_archive,
             pick_archive_file,
+            pick_multiple_archive_files,
             pick_source_files,
             pick_source_folder,
             pick_destination_folder,
